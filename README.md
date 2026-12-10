@@ -5,7 +5,7 @@ A platform where you can rant about trains being late and other IR problems in y
 Idea is mine, architecture is mine, implementation is done by AI (yk, time constraints and laziness)
 UPDATE: No, just no AI, implementation will be done purely in old school way, in gVim editor without autocomplete and light theme.
 ## Architecture
-![System architecture](./docs/arc.png)
+![System architecture](./docs/arc2.png)
 ## Tech stack
 1. Golang (net/http) for audio ingestor, history service
 2. FastAPI for renderer service (easy to implement LOL)
@@ -13,7 +13,10 @@ UPDATE: No, just no AI, implementation will be done purely in old school way, in
 4. PostgreSQL (through neon) for database
 5. Redis cloud for cache
 6. NextJS for frontend (and some random js libs for maps and stuff, pls ask gemini, i am not a frontend dev)
-7. Amazon S3 for object store
+7. Cloudflare r2 for object store
 8. Amazon SQS for message queue
+9. AWS Cloudfront+s3 for CDN (content delivery network)
+## NOTE2
+Please bear with cross cloud latency, I am too broke to pay expensive AWS bills. Everything comes at a cost (sometimes it comes in INR)
 
 
