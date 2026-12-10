@@ -3,6 +3,7 @@ A platform where you can rant about trains being late and other IR problems in y
 ## Note
 *DONE WHILE SITTING IN AN ACTUAL TRAIN
 Idea is mine, architecture is mine, implementation is done by AI (yk, time constraints and laziness)
+UPDATE: No, just no AI, implementation will be done purely in old school way, in gVim editor without autocomplete and light theme.
 ## Architecture
 ![System architecture](./docs/arc.png)
 ## Tech stack
