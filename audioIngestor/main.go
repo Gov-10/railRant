@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/joho/godotenv"
 	"log/slog"
 	"net/http"
 	"os"
+	"strconv"
 	"time"
+	//"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/joho/godotenv"
 )
 
 var ctx = context.Background()
@@ -36,6 +38,7 @@ func main() {
 	mux.HandleFunc("GET /dbhealth", middle(http.HandlerFunc(dbHandle)))
 	mux.HandleFunc("GET /", middle(http.HandlerFunc(rootHandle)))
 	mux.HandleFunc("POST /file", middle(http.HandlerFunc(psHandle)))
+	mux.HandleFunc("POST /file/{id}/complete", middle(http.HandlerFunc(updateHandle)))
 	slog.Info("server_start", "port", 8000)
 	if err := http.ListenAndServe(":8000", mux); err != nil {
 		slog.Error("server_failed_to_start", "error", err.Error())
@@ -54,6 +57,7 @@ func rootHandle(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"status": "Ok"})
 }
 func psHandle(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	var fileDet UploadSchema
 	if err := json.NewDecoder(r.Body).Decode(&fileDet); err != nil {
 		slog.Error("file_upload_schema_mismatch", "error", err.Error())
@@ -63,6 +67,8 @@ func psHandle(w http.ResponseWriter, r *http.Request) {
 	tx, err := db.Begin(ctx)
 	if err != nil {
 		slog.Error("failed_to_start_transaction", "error", err.Error())
+		http.Error(w, err.Error(), 500)
+		return
 	}
 	defer tx.Rollback(ctx)
 	event_id := uuid.New()
@@ -76,6 +82,18 @@ func psHandle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err1.Error(), 500)
 		return
 	}
+	payload, marshalErr := json.Marshal(map[string]any{"audio_file_id": id, "audio_file_key": fk, "event_id": event_id, "ip_address": fileDet.IpAddress, "train_number": fileDet.TrainNo, "train_pnr": fileDet.TrainPnr, "latitude": fileDet.Latitude, "longitude": fileDet.Longitude, "source": fileDet.Source, "destination": fileDet.Destination, "travel_date": fileDet.TravelDate, "created_at": time.Now()})
+	if marshalErr != nil {
+		slog.Error("marshalling_error", "error", marshalErr.Error())
+		http.Error(w, marshalErr.Error(), 500)
+		return
+	}
+	_, err2 := tx.Exec(ctx, `INSERT INTO outbox_events (aggregate_type, aggregate_id, event_type, payload) VALUES($1, $2, $3, $4)`, "audio_file", event_id, "audio_file.created", payload)
+	if err2 != nil {
+		slog.Error("failed_to_write_to_outbox_table", "error", err2.Error())
+		http.Error(w, err2.Error(), 500)
+		return
+	}
 	if err := tx.Commit(ctx); err != nil {
 		slog.Error("failed_to_commit_transaction", "error", err.Error())
 		http.Error(w, err.Error(), 500)
@@ -84,6 +102,57 @@ func psHandle(w http.ResponseWriter, r *http.Request) {
 	psUrl, err := generateUrl(file_key)
 	if err != nil {
 		http.Error(w, "failed to generate ps url", 500)
+		return
 	}
-	json.NewEncoder(w).Encode(map[string]any{"id": id, "file_key": fk, "file_url": psUrl})
+	json.NewEncoder(w).Encode(map[string]any{"id": id, "file_key": fk, "file_url": psUrl, "event_id": event_id})
 }
+func updateHandle(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	if id == "" {
+		slog.Error("id_not_provided")
+		http.Error(w, "id not provided", 400)
+		return
+	}
+	id2, convErr := strconv.ParseInt(id, 10, 64)
+	if convErr != nil {
+		http.Error(w, convErr.Error(), 500)
+		return
+	}
+	var cs CompleteSchema
+	if err := json.NewDecoder(r.Body).Decode(&cs); err != nil {
+		slog.Error("json_decoding_error", "error", err.Error())
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	event_id := cs.EventId
+	file_name := cs.FileName
+	file_key := event_id.String() + "-" + file_name
+	uploadedOrNot := UploadCheck(file_key)
+	if uploadedOrNot == false {
+		slog.Warn("file_not_found")
+		http.Error(w, "file not found with given creds", 404)
+		return
+	}
+	tx, err := db.Begin(ctx)
+	defer tx.Rollback(ctx)
+	if err != nil {
+		slog.Error("failed_to_start_transaction", "error", err.Error())
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	_, updateErr := tx.Exec(ctx, `UPDATE audio_file SET status = 'uploaded_to_r2' WHERE id2=$1 AND event_id=$2`, id2, event_id)
+	if updateErr != nil {
+		slog.Error("failed_to_update_status", "error", err.Error())
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	if er1 := tx.Commit(ctx); er1 != nil {
+		slog.Error("failed_to_commit", "error", err.Error())
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]any{"status": "upload complete"})
+}
+
+// A goroutine outbox worker that publishes to queue IF audio file status = 'uploaded_to_r2' -> NEXT TODO...Goddamit
