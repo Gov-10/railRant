@@ -1,17 +1,22 @@
 package main
 
-import "time"
+import (
+	"github.com/google/uuid"
+	"time"
+)
 
 type UploadSchema struct {
 	IpAddress   string    `json:"ip_address"`
 	TrainPnr    string    `json:"train_pnr"`
-	TrainNo     uint8     `json:"train_number"`
 	Latitude    string    `json:"latitude"`
 	Longitude   string    `json:"longitude"`
 	Source      string    `json:"source"`
-	Destination string    `json:"destination"`
-	TravelDate  time.Time `json:"travel_date"`
+	Destination string    `json:"destionation"`
 	FileName    string    `json:"file_name"`
+	TravelDate  time.Time `json:"travel_date"`
+	TrainNo     uint8     `json:"train_number"`
 }
-
-//Memory padding issues to be optimized later
+type CompleteSchema struct {
+	EventId  uuid.UUID `json:"event_id"`
+	FileName string    `json:"file_name"`
+}
