@@ -13,18 +13,21 @@ CREATE TABLE IF NOT EXISTS audio_file (
     role TEXT DEFAULT 'passenger',
     status TEXT DEFAULT 'ps_generated',
     travel_date DATE NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    verified BOOLEAN DEFAULT FALSE
 );
 CREATE INDEX IF NOT EXISTS idx ON audio_file USING hash(event_id);
 CREATE TABLE IF NOT EXISTS outbox_events (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     aggregate_type TEXT NOT NULL,
-    aggregate_id TEXT NOT NULL,
+    aggregate_id UUID NOT NULL,
     event_type TEXT NOT NULL,
     payload JSONB NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     published_at TIMESTAMPTZ
+    uploaded BOOLEAN DEFAULT FALSE
 );
 CREATE INDEX IF NOT EXISTS idx2 ON outbox_events (id) WHERE published_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx3 ON outbox_events USING hash(aggregate_id);
 COMMIT;
 
