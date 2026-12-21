@@ -3,12 +3,15 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"github.com/google/uuid"
+	"errors"
 	"log/slog"
 	"net/http"
 	"os"
 	"strconv"
 	"time"
+
+	"github.com/google/uuid"
+
 	//"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/joho/godotenv"
@@ -34,6 +37,7 @@ func main() {
 	if err := db.Ping(ctx); err != nil {
 		slog.Warn("failed_to_ping", "error", err.Error())
 	}
+	go outboxWorker(ctx, 500*time.Millisecond)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /dbhealth", middle(http.HandlerFunc(dbHandle)))
 	mux.HandleFunc("GET /", middle(http.HandlerFunc(rootHandle)))
@@ -82,7 +86,7 @@ func psHandle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err1.Error(), 500)
 		return
 	}
-	payload, marshalErr := json.Marshal(map[string]any{"audio_file_id": id, "audio_file_key": fk, "event_id": event_id, "ip_address": fileDet.IpAddress, "train_number": fileDet.TrainNo, "train_pnr": fileDet.TrainPnr, "latitude": fileDet.Latitude, "longitude": fileDet.Longitude, "source": fileDet.Source, "destination": fileDet.Destination, "travel_date": fileDet.TravelDate, "created_at": time.Now()})
+	payload, marshalErr := json.Marshal(map[string]any{"audio_file_id": id, "audio_file_key": fk, "event_id": event_id, "ip_address": fileDet.IpAddress, "train_number": fileDet.TrainNo, "train_pnr": pnr, "latitude": fileDet.Latitude, "longitude": fileDet.Longitude, "source": fileDet.Source, "destination": fileDet.Destination, "travel_date": fileDet.TravelDate, "created_at": time.Now()})
 	if marshalErr != nil {
 		slog.Error("marshalling_error", "error", marshalErr.Error())
 		http.Error(w, marshalErr.Error(), 500)
@@ -128,7 +132,11 @@ func updateHandle(w http.ResponseWriter, r *http.Request) {
 	event_id := cs.EventId
 	file_name := cs.FileName
 	file_key := event_id.String() + "-" + file_name
-	uploadedOrNot := UploadCheck(file_key)
+	uploadedOrNot, uploErr := UploadCheck(file_key)
+	if uploErr != nil {
+		http.Error(w, "bucket config error", 500)
+		return
+	}
 	if uploadedOrNot == false {
 		slog.Warn("file_not_found")
 		http.Error(w, "file not found with given creds", 404)
@@ -147,6 +155,12 @@ func updateHandle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
+	_, outboxErr := tx.Exec(ctx, `UPDATE outbox_events SET uploaded=TRUE WHERE aggregate_id = $1`, event_id)
+	if outboxErr != nil {
+		slog.Error("outbox_table_update_error", "error", outboxErr.Error())
+		http.Error(w, outboxErr.Error(), 500)
+		return
+	}
 	if er1 := tx.Commit(ctx); er1 != nil {
 		slog.Error("failed_to_commit", "error", err.Error())
 		http.Error(w, err.Error(), 500)
@@ -154,5 +168,17 @@ func updateHandle(w http.ResponseWriter, r *http.Request) {
 	}
 	json.NewEncoder(w).Encode(map[string]any{"status": "upload complete"})
 }
-
-// A goroutine outbox worker that publishes to queue IF audio file status = 'uploaded_to_r2' -> NEXT TODO...Goddamit
+func outboxWorker(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := publishQ(ctx, 50); err != nil && !errors.Is(err, context.Canceled) {
+				slog.Error("publishing_to_q_error", "error", err.Error())
+			}
+		}
+	}
+}
