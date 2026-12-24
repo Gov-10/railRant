@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	//"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/joho/godotenv"
 )
@@ -43,6 +44,7 @@ func main() {
 	mux.HandleFunc("GET /", middle(http.HandlerFunc(rootHandle)))
 	mux.HandleFunc("POST /file", middle(http.HandlerFunc(psHandle)))
 	mux.HandleFunc("POST /file/{id}/complete", middle(http.HandlerFunc(updateHandle)))
+	mux.HandleFunc("POST /resolved/{id}", middle(http.HandlerFunc(resolveHandle)))
 	slog.Info("server_start", "port", 8000)
 	if err := http.ListenAndServe(":8000", mux); err != nil {
 		slog.Error("server_failed_to_start", "error", err.Error())
@@ -149,7 +151,7 @@ func updateHandle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	_, updateErr := tx.Exec(ctx, `UPDATE audio_file SET status = 'uploaded_to_r2' WHERE id2=$1 AND event_id=$2`, id2, event_id)
+	_, updateErr := tx.Exec(ctx, `UPDATE audio_file SET status = 'uploaded_to_r2' WHERE id2=$1 AND event_id=$2 AND resolved=FALSE`, id2, event_id)
 	if updateErr != nil {
 		slog.Error("failed_to_update_status", "error", err.Error())
 		http.Error(w, err.Error(), 500)
@@ -181,4 +183,44 @@ func outboxWorker(ctx context.Context, interval time.Duration) {
 			}
 		}
 	}
+}
+func resolveHandle(w http.ResponseWriter, r *http.Request){
+	ctx := r.Context()
+	id := r.PathValue("id")
+	if id == ""{
+		slog.Error("id_not_provided")
+		http.Error(w, "id not provided", 400)
+		return
+	}
+	var cus ComplainUpdateSchema
+	if decErr := json.NewDecoder(r.Body).Decode(&cus); decErr != nil{
+		slog.Error("decoding_error", "error", decErr.Error())
+		http.Error(w, "error decoding schema", 400)
+		return
+	}
+	tx, TranErr := db.Begin(ctx)
+	defer tx.Rollback(ctx)
+	if TranErr != nil{
+		slog.Error("error_starting_transaction", "error", TranErr.Error())
+		http.Error(w, "error starting db transaction", 500)
+		return
+	}
+	_,qErr := tx.Exec(ctx, `UPDATE audio_file SET resolved=TRUE, resolved_at=NOW() WHERE event_id=$1 AND id=$2`, cus.EventID, id)
+	if qErr != nil{
+		if errors.Is(qErr, pgx.ErrNoRows){
+			slog.Error("no_record")
+			http.Error(w, "no record found", 404)
+			return
+		} else {
+			slog.Error("db_update_error", "error", qErr.Error())
+			http.Error(w, "failed to update", 500)
+			return
+		}
+	}
+	if e := tx.Commit(ctx); e != nil{
+		slog.Error("transaction_commit_error", "error", e.Error())
+		http.Error(w, "failed to write", 500)
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]string{"message": "Your complaint has been resolved, thank you for choosing RailRant"})
 }

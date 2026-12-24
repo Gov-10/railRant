@@ -20,3 +20,6 @@ type CompleteSchema struct {
 	EventId  uuid.UUID `json:"event_id"`
 	FileName string    `json:"file_name"`
 }
+type ComplainUpdateSchema struct{
+	EventID uuid.UUID `json:"event_id"`
+}

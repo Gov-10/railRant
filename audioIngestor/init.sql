@@ -1,7 +1,7 @@
 BEGIN;
 CREATE TABLE IF NOT EXISTS audio_file (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    event_id UUID NOT NULL,
+    event_id UUID NOT NULL UNIQUE,
     ip_address TEXT NOT NULL,
     train_pnr TEXT,
     train_number INT NOT NULL,
@@ -14,7 +14,9 @@ CREATE TABLE IF NOT EXISTS audio_file (
     status TEXT DEFAULT 'ps_generated',
     travel_date DATE NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    verified BOOLEAN DEFAULT FALSE
+    verified BOOLEAN DEFAULT FALSE,
+    resolved BOOLEAN DEFAULT FALSE,
+    resolved_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx ON audio_file USING hash(event_id);
 CREATE TABLE IF NOT EXISTS outbox_events (
