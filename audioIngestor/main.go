@@ -44,6 +44,7 @@ func main() {
 	mux.HandleFunc("GET /", middle(http.HandlerFunc(rootHandle)))
 	mux.HandleFunc("POST /file", middle(http.HandlerFunc(psHandle)))
 	mux.HandleFunc("POST /file/{id}/complete", middle(http.HandlerFunc(updateHandle)))
+	mux.HandleFunc("POST /status/{id}", middle(http.HandlerFunc(checkStatusHandle)))
 	mux.HandleFunc("POST /resolved/{id}", middle(http.HandlerFunc(resolveHandle)))
 	slog.Info("server_start", "port", 8000)
 	if err := http.ListenAndServe(":8000", mux); err != nil {
@@ -80,9 +81,22 @@ func psHandle(w http.ResponseWriter, r *http.Request) {
 	event_id := uuid.New()
 	file_key := event_id.String() + "-" + fileDet.FileName
 	pnr := PnrHasher(fileDet.TrainPnr, []byte(os.Getenv("HASH_SECRET")))
+	uniqueKey, genErr := generateKey()
+	if genErr != nil {
+		slog.Error("error_generating_key", "error", genErr.Error())
+		http.Error(w, genErr.Error(), 500)
+		return
+	}
+	var p *Params
+	argKey, argErr := hashKey(uniqueKey, p)
+	if argErr != nil {
+		slog.Error("key_hashing_error", "error", argErr.Error())
+		http.Error(w, argErr.Error(), 500)
+		return
+	}
 	var fk string
 	var id int
-	err1 := tx.QueryRow(ctx, `INSERT INTO audio_file (event_id, ip_address, train_pnr, train_number, latitude, longitude, source, destination, file_key, travel_date, created_at) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id, file_key`, event_id, fileDet.IpAddress, pnr, fileDet.TrainNo, fileDet.Latitude, fileDet.Longitude, fileDet.Source, fileDet.Destination, file_key, fileDet.TravelDate, time.Now()).Scan(&id, &fk)
+	err1 := tx.QueryRow(ctx, `INSERT INTO audio_file (event_id, ip_address, train_pnr, train_number, latitude, longitude, source, destination, file_key, travel_date, created_at, access_key) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id, file_key`, event_id, fileDet.IpAddress, pnr, fileDet.TrainNo, fileDet.Latitude, fileDet.Longitude, fileDet.Source, fileDet.Destination, file_key, fileDet.TravelDate, time.Now(), argKey).Scan(&id, &fk)
 	if err1 != nil {
 		slog.Error("failed_to_write_file_metadata", "error", err1.Error())
 		http.Error(w, err1.Error(), 500)
@@ -184,30 +198,54 @@ func outboxWorker(ctx context.Context, interval time.Duration) {
 		}
 	}
 }
-func resolveHandle(w http.ResponseWriter, r *http.Request){
+func resolveHandle(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := r.PathValue("id")
-	if id == ""{
+	if id == "" {
 		slog.Error("id_not_provided")
 		http.Error(w, "id not provided", 400)
 		return
 	}
 	var cus ComplainUpdateSchema
-	if decErr := json.NewDecoder(r.Body).Decode(&cus); decErr != nil{
+	if decErr := json.NewDecoder(r.Body).Decode(&cus); decErr != nil {
 		slog.Error("decoding_error", "error", decErr.Error())
 		http.Error(w, "error decoding schema", 400)
 		return
 	}
+	var accessHash string
 	tx, TranErr := db.Begin(ctx)
 	defer tx.Rollback(ctx)
-	if TranErr != nil{
+	if TranErr != nil {
 		slog.Error("error_starting_transaction", "error", TranErr.Error())
 		http.Error(w, "error starting db transaction", 500)
 		return
 	}
-	_,qErr := tx.Exec(ctx, `UPDATE audio_file SET resolved=TRUE, resolved_at=NOW() WHERE event_id=$1 AND id=$2`, cus.EventID, id)
-	if qErr != nil{
-		if errors.Is(qErr, pgx.ErrNoRows){
+	e := tx.QueryRow(ctx, `SELECT access_key FROM audio_file WHERE event_id=$1 AND id=$2`, cus.EventID, id).Scan(&accessHash)
+	if e != nil {
+		if errors.Is(e, pgx.ErrNoRows) {
+			slog.Error("no_record")
+			http.Error(w, "no record found", 404)
+			return
+		} else {
+			slog.Error("query_error", "error", e.Error())
+			http.Error(w, "db error", 500)
+			return
+		}
+	}
+	c, checkErr := keyCheck(cus.Key, accessHash)
+	if checkErr != nil {
+		slog.Error("key_hash_compare_error", "error", checkErr.Error())
+		http.Error(w, "failed to compare key", 500)
+		return
+	}
+	if c == false {
+		slog.Error("keys_mismatch", "ip_address", r.RemoteAddr)
+		http.Error(w, "key does not match", 401)
+		return
+	}
+	_, qErr := tx.Exec(ctx, `UPDATE audio_file SET resolved=TRUE, resolved_at=NOW() WHERE event_id=$1 AND id=$2`, cus.EventID, id)
+	if qErr != nil {
+		if errors.Is(qErr, pgx.ErrNoRows) {
 			slog.Error("no_record")
 			http.Error(w, "no record found", 404)
 			return
@@ -217,10 +255,59 @@ func resolveHandle(w http.ResponseWriter, r *http.Request){
 			return
 		}
 	}
-	if e := tx.Commit(ctx); e != nil{
+	_, outbErr := tx.Exec(ctx, `UPDATE outbox_events SET resolved=TRUE WHERE aggregate_id=$1`, cus.EventID)
+	if outbErr != nil {
+		if errors.Is(outbErr, pgx.ErrNoRows) {
+			slog.Error("no_record_in_outbox")
+			http.Error(w, "no record found in outbox table", 404)
+			return
+		} else {
+			slog.Error("outbox_update_error", "error", outbErr.Error())
+			http.Error(w, "failed to update outbox table", 500)
+			return
+		}
+	}
+	if e := tx.Commit(ctx); e != nil {
 		slog.Error("transaction_commit_error", "error", e.Error())
 		http.Error(w, "failed to write", 500)
 		return
 	}
 	json.NewEncoder(w).Encode(map[string]string{"message": "Your complaint has been resolved, thank you for choosing RailRant"})
+}
+func checkStatusHandle(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	if id == "" {
+		slog.Error("id_not_provided")
+		http.Error(w, "id not provided", 400)
+		return
+	}
+	var st StatusSchema
+	if er := json.NewDecoder(r.Body).Decode(&st); er != nil {
+		slog.Error("decoding_error", "error", er.Error())
+		http.Error(w, "invalid schema", 400)
+		return
+	}
+	tx, stErr := db.Begin(ctx)
+	defer tx.Rollback(ctx)
+	if stErr != nil {
+		slog.Error("transaction_start_error", "error", stErr.Error())
+		http.Error(w, "db error", 500)
+		return
+	}
+	var status string
+	var resolved bool
+	var resolved_at time.Time
+	stat := tx.QueryRow(ctx, `SELECT status,resolved, resolved_at FROM audio_file WHERE event_id=$1 AND id=$2 FOR UPDATE SKIP LOCKED`, st.EventID, id).Scan(&status, &resolved, &resolved_at)
+	if stat != nil {
+		slog.Error("query_error", "error", stat.Error())
+		http.Error(w, "db error", 500)
+		return
+	}
+	if e := tx.Commit(ctx); e != nil {
+		slog.Error("commit_error", "error", e.Error())
+		http.Error(w, "db error", 500)
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]any{"status": status, "resolved": resolved, "resolved_at": resolved_at})
 }
